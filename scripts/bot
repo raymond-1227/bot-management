@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script="$(readlink -f -- "${BASH_SOURCE[0]}")"
+dir="$(dirname -- "$(dirname -- "$script")")/services"
+action="${1:-list}"
+target="${2:-}"
+
+usage() {
+    cat <<'HELP'
+Usage: bot <command> [name|all]
+
+Service management:
+  list          List services and resource usage
+  register      Register and enable services
+  unregister    Stop and unregister services
+  start         Start services
+  stop          Stop services
+  restart       Restart services
+  status        Show detailed status
+  log           Follow service logs
+  monit         Monitor system resources
+
+Configuration:
+  enable        Enable startup on boot
+  disable       Disable startup on boot
+  verify        Validate service files
+  reload        Reload systemd configuration
+  apply         Validate, reload and restart running services
+  help          Show this help
+HELP
+}
+
+service_snapshot() {
+    local unit data
+    local -a props=(
+        -p LoadState
+        -p ActiveState
+        -p SubState
+        -p MainPID
+        -p NRestarts
+        -p UnitFileState
+        -p CPUUsageNSec
+        -p MemoryCurrent
+        -p ExecMainStartTimestampMonotonic
+    )
+
+    for unit in "$@"; do
+        if ! data=$(systemctl --user show --all "${props[@]}" -- "$unit"); then
+            [[ $data == *'LoadState=not-found'* ]] || return 1
+        fi
+
+        if [[ $data != *'LoadState='* ]]; then
+            printf 'Cannot read service properties: %s\n' "$unit" >&2
+            return 1
+        fi
+
+        printf '@unit=%s\n%s\n' "$unit" "$data"
+    done
+}
+
+list_services() {
+    local first second t1 t2 color=0
+
+    if [[ -t 1 && -z ${NO_COLOR+x} ]]; then
+        color=1
+    fi
+
+    first=$(service_snapshot "$@") || return 1
+    read -r t1 _ < /proc/uptime
+
+    sleep 1
+
+    second=$(service_snapshot "$@") || return 1
+    read -r t2 _ < /proc/uptime
+
+    printf '@sample=1\n%s\n@sample=2\n%s\n' "$first" "$second" |
+        LC_ALL=C awk -v names="$*" -v t1="$t1" -v t2="$t2" -v color="$color" '
+    BEGIN {
+        n = split(names, units, " ")
+        width = 12
+
+        for (i = 1; i <= n; i++) {
+            name = units[i]
+            sub(/\.service$/, "", name)
+
+            if (length(name) > width)
+                width = length(name)
+        }
+    }
+
+    function valid(v) {
+        return v ~ /^[0-9]+$/ && length(v) < 19
+    }
+
+    function memory(v) {
+        return sprintf("%.1f MiB", v / 1048576)
+    }
+
+    function uptime(s) {
+        s = int(s)
+
+        if (s < 0)
+            return "-"
+        if (s >= 86400)
+            return sprintf("%dd %dh", int(s/86400), int(s%86400/3600))
+        if (s >= 3600)
+            return sprintf("%dh %dm", int(s/3600), int(s%3600/60))
+        if (s >= 60)
+            return sprintf("%dm %ds", int(s/60), s%60)
+
+        return sprintf("%ds", s)
+    }
+
+    function paint(s, c) {
+        return color ? "\033[" c "m" s "\033[0m" : s
+    }
+
+    function row(name, pid, up, restarts, status, cpu, ram, boot, c) {
+        printf "│ %-*s │ %7s │ %-10s │ %8s │ %s │ %7s │ %11s │ %-10s │\n",
+            width, name, pid, up, restarts,
+            paint(sprintf("%-14s", status), c),
+            cpu, ram, boot
+    }
+
+    function line(l, m, r,    i, j, a, s) {
+        split((width+2) " 9 12 10 16 9 13 12", a, " ")
+        s = l
+
+        for (i = 1; i <= 8; i++) {
+            for (j = 1; j <= a[i]; j++)
+                s = s "─"
+
+            s = s (i == 8 ? r : m)
+        }
+
+        print s
+    }
+
+    /^@sample=/ {
+        sample = substr($0, 9)
+        id = ""
+        next
+    }
+
+    /^@unit=/ {
+        id = substr($0, 7)
+        next
+    }
+
+    id != "" && index($0, "=") {
+        p = index($0, "=")
+        key = substr($0, 1, p-1)
+        value = substr($0, p+1)
+
+        data[sample,id,key] = value
+    }
+
+    END {
+        line("┌", "┬", "┐")
+
+        row("NAME", "PID", "UPTIME", "RESTARTS", "STATUS", "CPU", "MEMORY", "BOOT", "36")
+
+        line("├", "┼", "┤")
+
+        for (i = 1; i <= n; i++) {
+            id = units[i]
+            name = id
+            sub(/\.service$/, "", name)
+
+            pid = data[2,id,"MainPID"]
+            load = data[2,id,"LoadState"]
+            state = data[2,id,"ActiveState"]
+            substate = data[2,id,"SubState"]
+            boot = data[2,id,"UnitFileState"]
+            starts = data[2,id,"ExecMainStartTimestampMonotonic"]
+            restarts = data[2,id,"NRestarts"]
+
+            cpu = ram = up = "-"
+            c = 90
+
+            if (load == "not-found") {
+                status = "unregistered"
+            } else if (load != "loaded") {
+                status = load == "" ? "unknown" : load
+                c = 31
+            } else if (state == "active" && substate == "running") {
+                status = "online"
+                c = 32
+                online++
+            } else if (substate == "auto-restart") {
+                status = "restarting"
+                c = 33
+            } else if (state == "failed") {
+                status = "failed"
+                c = 31
+            } else if (state == "inactive") {
+                status = "stopped"
+            } else {
+                status = state == "" ? "unknown" : state
+                c = 33
+            }
+
+            if (valid(pid) && pid > 0) {
+                if (valid(starts) && starts > 0)
+                    up = uptime(t2 - starts / 1000000)
+
+                a = data[1,id,"CPUUsageNSec"]
+                b = data[2,id,"CPUUsageNSec"]
+
+                if (pid == data[1,id,"MainPID"] &&
+                    starts == data[1,id,"ExecMainStartTimestampMonotonic"] &&
+                    valid(a) && valid(b) && b >= a && t2 > t1) {
+                    pct = (b-a) / (t2-t1) / 10000000
+                    cpu = sprintf("%.1f%%", pct)
+                    totalCPU += pct
+                    nc++
+                }
+
+                b = data[2,id,"MemoryCurrent"]
+
+                if (valid(b)) {
+                    ram = memory(b)
+                    totalRAM += b
+                    nm++
+                }
+            } else {
+                pid = "-"
+            }
+
+            if (!valid(restarts) || load == "not-found")
+                restarts = "-"
+
+            if (boot == "linked" || boot == "linked-runtime")
+                boot = "disabled"
+            else if (boot == "enabled-runtime")
+                boot = "runtime"
+            else if (boot == "")
+                boot = "-"
+
+            row(name, pid, up, restarts, status, cpu, ram, boot, c)
+        }
+
+        line("└", "┴", "┘")
+
+        printf "%d services · %d online\n", n, online
+
+        printf "CPU: %s · Memory: %s (measured services)\n",
+            nc ? sprintf("%.1f%%", totalCPU) : "-",
+            nm ? memory(totalRAM) : "-"
+    }'
+}
+
+case "$action" in
+    help|-h|--help)
+        usage
+        exit 0
+        ;;
+    reload)
+        exec systemctl --user daemon-reload
+        ;;
+    monit)
+        exec systemd-cgtop
+        ;;
+    list|status|log|verify)
+        target="${target:-all}"
+        ;;
+    register|unregister|start|stop|restart|enable|disable|apply)
+        if [[ -z "$target" ]]; then
+            echo "Specify a service name or all." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Unknown command: $action" >&2
+        usage
+        exit 1
+        ;;
+esac
+
+units=()
+paths=()
+
+for file in "$dir"/*.service; do
+    [[ -f "$file" ]] || continue
+
+    unit="${file##*/}"
+
+    if [[ "$target" == all || "$unit" == "${target%.service}.service" ]]; then
+        units+=("$unit")
+        paths+=("$file")
+    fi
+done
+
+if ((${#units[@]} == 0)); then
+    echo "No matching services: $target" >&2
+    exit 1
+fi
+
+case "$action" in
+    list)
+        list_services "${units[@]}"
+        ;;
+    register|enable)
+        systemd-analyze --user verify "${paths[@]}"
+        systemctl --user enable "${paths[@]}"
+        ;;
+    unregister)
+        systemctl --user disable --now "${units[@]}"
+        ;;
+    disable)
+        systemctl --user disable "${units[@]}"
+        systemctl --user link "${paths[@]}"
+        ;;
+    verify)
+        systemd-analyze --user verify "${paths[@]}"
+        ;;
+    apply)
+        systemd-analyze --user verify "${paths[@]}"
+        systemctl --user daemon-reload
+        systemctl --user try-restart "${units[@]}"
+        ;;
+    log)
+        filters=()
+
+        for unit in "${units[@]}"; do
+            filters+=(-u "$unit")
+        done
+
+        journalctl --user "${filters[@]}" -n 50 -f
+        ;;
+    *)
+        systemctl --user "$action" "${units[@]}"
+        ;;
+esac
