@@ -1,0 +1,14 @@
+[Unit]
+Description=Discord Bot
+
+[Service]
+Type=exec
+WorkingDirectory=%h/path/to/project-dir
+ExecStart=%h/.bun/bin/bun index.ts
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+MemoryAccounting=true
+
+[Install]
+WantedBy=default.target
